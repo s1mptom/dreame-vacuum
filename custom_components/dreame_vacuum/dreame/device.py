@@ -8,7 +8,7 @@ import zlib
 import base64
 from datetime import datetime
 from random import randrange
-from typing import Any, Final, Optional
+from typing import Any, Optional
 
 from .types import (
     NamedAttribute,
@@ -17,7 +17,6 @@ from .types import (
     DID,
     ACTION_AVAILABILITY,
     PROPERTY_AVAILABILITY,
-    CLOUD_CACHED_PROPERTIES,
     CONSUMABLE_PROPERTIES,
     DISCARDED_PROPERTIES,
     UNUSED_PROPERTIES,
@@ -325,11 +324,6 @@ from .map import DreameMapVacuumMapManager, DreameVacuumMapDecoder
 
 _LOGGER = logging.getLogger(__name__)
 
-# Properties per rpc call over the Mi Home cloud. The app was captured using batches of 20 and
-# 25 there, so 25 is used. The local miIO transport and the Dreame cloud keep the sizes chosen
-# in _request_properties.
-PROPERTY_CHUNK_SIZE_CLOUD: Final = 25
-
 
 class DreameVacuumDevice:
     """Support for Dreame Vacuum"""
@@ -367,12 +361,6 @@ class DreameVacuumDevice:
         self._previous_cleangenius: int = None
         # Device do not request properties that returned -1 as result. This property used for overriding that behavior at first connection
         self._ready: bool = False
-        # Discovery (the first poll, which asks for every known property) must complete before
-        # the property list is narrowed down to what answered - a batch lost to a hiccup would
-        # otherwise drop those properties until the next restart.
-        self._discovery_incomplete: bool = False
-        # Properties the cloud serves from its cache; refined at runtime from net_cost.
-        self._cloud_cached_properties: set[int] = {prop.value for prop in CLOUD_CACHED_PROPERTIES}
         # Last settings properties requested time
         self._last_settings_request: float = 0
         self._last_map_list_request: float = 0  # Last map list property requested time
@@ -900,55 +888,28 @@ class DreameVacuumDevice:
             return False
 
         local = self._protocol.device is not None and not (self._protocol.prefer_cloud and self._protocol.device_cloud)
-        max_properties = 15
+        # The Mi Home app asks for up to 25 properties per call; other transports were not measured
+        max_properties = 25 if self._protocol.mi_home_rpc else 15
         max_bulk_properties = 10
 
-        # Local miIO answers a bulk property only on its own, the cloud tops it up to 10
-        if local:
-            max_bulk_properties = 1
+        batches = []
+        standard = property_list.copy()
+        for bulk in bulk_list:
+            batch = [bulk]
+            if not local:
+                batch.extend(standard[: max_bulk_properties - 1])
+                standard = standard[max_bulk_properties - 1 :]
+            batches.append(batch)
+        while standard:
+            batches.append(standard[:max_properties])
+            standard = standard[max_properties:]
 
-        discovery = not self._ready
-        results = []
-        # Empty batches are dropped before dispatch: the protocol filters them too, and a
-        # mismatch between what is sent and what comes back would misalign the results.
-        pending = [
-            batch
-            for batch in self._property_batches(property_list, bulk_list, max_properties, max_bulk_properties)
-            if batch
-        ]
-        timeout = 10 if len(pending) > 1 else None
         request_time = time.monotonic()
-
-        # Mi Home issues its property calls together instead of chaining them, so a poll costs
-        # one round trip rather than one per chunk. A batch that fails is not retried forever:
-        # the values it carries stay in memory and the next cycle asks for them again. Only
-        # during discovery is a loss permanent, so there the failed batches get one more try
-        # and an incomplete pass refuses to latch _ready.
-        for attempt in range(2 if discovery else 1):
-            if not pending:
-                break
-            if attempt:
-                _LOGGER.debug("Retrying %s property batch(es) of the discovery pass", len(pending))
-            failed = []
-            batch_results = self._protocol.get_properties_batches(pending, timeout=timeout)
-            for batch, (result, net_cost) in zip(pending, batch_results):
-                if result is None:
-                    failed.append(batch)
-                    continue
-                results.extend(result)
-                self._learn_property_cost(batch, net_cost)
-            pending = failed
-
-        if pending:
-            if not results:
-                # Nothing answered at all: the device is gone, not a batch lost to a hiccup
+        results = []
+        for result in self._protocol.get_properties_batches(batches, timeout=(10 if len(batches) > 1 else None)):
+            if result is None:
                 raise DeviceException(key="device_unavailable") from None
-            lost = sum(len(batch) for batch in pending)
-            if discovery:
-                self._discovery_incomplete = True
-                _LOGGER.warning("Discovery incomplete: %s properties did not answer, retrying next cycle", lost)
-            else:
-                _LOGGER.debug("%s properties did not answer this cycle, keeping previous values", lost)
+            results.extend(result)
 
         if DreameVacuumProperty.CLEANING_PROGRESS_INFO in properties and (
             not self._ready or DreameVacuumProperty.CLEANING_PROGRESS_INFO.value in self.data
@@ -965,7 +926,6 @@ class DreameVacuumDevice:
             if result is not None:
                 results.extend(result)
 
-        # A value pushed while the request was in flight is newer than the polled one
         if self._push_time:
             results = [
                 prop
@@ -977,78 +937,6 @@ class DreameVacuumDevice:
             ]
 
         return self._handle_properties(results)
-
-    @property
-    def _mi_home_rpc(self) -> bool:
-        """True when properties travel over the Mi Home cloud rpc tunnel.
-
-        Everything learned from the app applies to that transport only: the local miIO socket
-        has its own packet limits and the Dreame cloud was never measured, so both keep the
-        behaviour they had before.
-        """
-        protocol = self._protocol
-        return bool(
-            (protocol.prefer_cloud or not protocol.device) and protocol.device_cloud and not protocol.dreame_cloud
-        )
-
-    def _property_batches(self, property_list, bulk_list, max_properties, max_bulk_properties) -> list:
-        """Split properties into request batches, cloud-cached ones kept apart.
-
-        The cloud answers some properties from its own cache without waking the vacuum. Mixing
-        those with device-bound properties makes the whole batch wait for the robot, so they
-        travel in their own (effectively free) request, exactly as the app does it. Other
-        transports keep upstream's plain chunking.
-        """
-        if not self._mi_home_rpc:
-            return self._chunk_properties(property_list, bulk_list, max_properties, max_bulk_properties)
-
-        def cached(item) -> bool:
-            return int(item["did"]) in self._cloud_cached_properties
-
-        batches = []
-        for in_cache in (True, False):
-            batches.extend(
-                self._chunk_properties(
-                    [item for item in property_list if cached(item) == in_cache],
-                    [item for item in bulk_list if cached(item) == in_cache],
-                    PROPERTY_CHUNK_SIZE_CLOUD,
-                    max_bulk_properties,
-                )
-            )
-        return batches
-
-    @staticmethod
-    def _chunk_properties(property_list, bulk_list, max_properties, max_bulk_properties) -> list:
-        """Upstream's chunking: every bulk property opens its own batch, topped up to max_bulk_properties."""
-        batches = []
-        standard = list(property_list)
-        for bulk in bulk_list:
-            batch = [bulk]
-            if max_bulk_properties > 1:
-                batch.extend(standard[: max_bulk_properties - 1])
-                standard = standard[max_bulk_properties - 1 :]
-            batches.append(batch)
-        while standard:
-            batches.append(standard[:max_properties])
-            standard = standard[max_properties:]
-        return batches
-
-    def _learn_property_cost(self, batch, net_cost) -> None:
-        """Keep the cached/device split honest for this particular model.
-
-        net_cost is what the cloud reports for the call: zero means it never reached the
-        vacuum. A batch that was expected to be free but wasn't gets demoted, which at worst
-        returns the behaviour to a single device-bound request.
-        """
-        if net_cost is None:
-            return
-
-        dids = {int(item["did"]) for item in batch}
-        if net_cost == 0:
-            self._cloud_cached_properties.update(dids)
-        elif dids & self._cloud_cached_properties:
-            _LOGGER.debug("Properties answered by the device in %sms, no longer treated as cached", net_cost)
-            self._cloud_cached_properties.difference_update(dids)
 
     def _update_status(self, task_status: DreameVacuumTaskStatus, status: DreameVacuumStatus) -> None:
         """Update status properties on memory for map renderer to update the image before action is sent to the device."""
@@ -2712,19 +2600,13 @@ class DreameVacuumDevice:
                 self.available = True
 
             if not self._ready:
-                # A discovery pass that lost a batch must not be latched: _request_properties
-                # narrows the polled list down to whatever answered, so the missing properties
-                # would stay missing until the next restart.
-                if self._discovery_incomplete:
-                    self._discovery_incomplete = False
-                else:
-                    self._ready = True
-                    if (
-                        self.device_connected
-                        and self.capability.dock_status
-                        and DreameVacuumProperty.KEEP_ALIVE.value not in self.data
-                    ):
-                        self._request_properties([DreameVacuumProperty.KEEP_ALIVE])
+                self._ready = True
+                if (
+                    self.device_connected
+                    and self.capability.dock_status
+                    and DreameVacuumProperty.KEEP_ALIVE.value not in self.data
+                ):
+                    self._request_properties([DreameVacuumProperty.KEEP_ALIVE])
             else:
                 self._property_changed(False)
 

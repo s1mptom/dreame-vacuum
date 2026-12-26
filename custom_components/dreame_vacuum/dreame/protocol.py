@@ -76,6 +76,10 @@ MI_HOME_APP_API: Final = True
 # are unknown, so every other country keeps the api.io.mi.com path until measured.
 MI_HOME_APP_API_COUNTRIES: Final = ("cn",)
 
+# Seconds between token renewals made from inside a request. Logging in too often locks the
+# account; a token rejected again sooner is left to the login of the next update cycle.
+TOKEN_RENEWAL_INTERVAL: Final = 600
+
 
 def _run_callback(callback, response) -> None:
     """Run an async request callback without letting it kill the worker thread."""
@@ -1752,7 +1756,6 @@ class DreameVacuumMiHomeCloudProtocol:
         self.captcha_img = None
         self._fail_count = 0
         self._connected = False
-        self.last_net_cost = None  # net_cost of the last rpc call (0 = served from cloud cache)
         # Mi Home keeps two rpc calls in flight instead of chaining them. requests.Session is
         # not thread safe, so parallel workers get their own persistent session; the pool
         # threads are reused, which keeps the TLS connection alive between update cycles.
@@ -1760,6 +1763,7 @@ class DreameVacuumMiHomeCloudProtocol:
         self._worker_sessions = thread_local()
         # serviceToken and ssecurity are rotated together, so only one thread may renew them
         self._auth_lock = Lock()
+        self._next_renewal = 0
 
         # Which of the two Xiaomi front ends this session talks to (see MI_HOME_APP_API)
         self._app_api = MI_HOME_APP_API and country in MI_HOME_APP_API_COUNTRIES
@@ -2114,6 +2118,9 @@ class DreameVacuumMiHomeCloudProtocol:
             self._connected = True
         else:
             self._ssecurity = None
+            # Without ssecurity no request can be signed, so nothing else would clear these
+            self._logged_in = False
+            self._connected = False
 
         return self._logged_in
 
@@ -2450,13 +2457,9 @@ class DreameVacuumMiHomeCloudProtocol:
         retries = 0
         if not retry_count or retry_count < 0:
             retry_count = 0
-        # Map objects are prefetched in parallel, so this can run on a worker thread; each
-        # one has to use its own session (see _request_session). The timeout is longer than
-        # for api calls because a map object from the Chinese storage can take seconds.
-        session = self._request_session()
         while retries < retry_count + 1:
             try:
-                response = session.get(url, timeout=10)
+                response = self._get_session().get(url, timeout=6)
             except Exception as ex:
                 response = None
                 _LOGGER.warning("Unable to get file at %s: %s", url, ex)
@@ -2502,37 +2505,16 @@ class DreameVacuumMiHomeCloudProtocol:
             retry_count,
         )
 
-    def _send_with_cost(self, method, parameters, retry_count: int = 2, timeout=None) -> Tuple[Any, Any]:
-        """Send an rpc call and return (result, net_cost).
-
-        The cloud reports how long the call took to reach the device: net_cost == 0 means it
-        was answered from the cloud's own cache without waking the vacuum. Mi Home uses that
-        to keep its cached properties in a separate, effectively free batch.
-        """
+    def send(self, method, parameters, retry_count: int = 2, timeout=None) -> Any:
         api_response = self._api_call(
             f"{self._rpc_path}/{self._did}", {"method": method, "params": parameters}, retry_count, timeout
         )
         if api_response is None or "result" not in api_response:
-            return None, None
-        return api_response["result"], api_response.get("net_cost")
-
-    def send(self, method, parameters, retry_count: int = 2, timeout=None) -> Any:
-        result, net_cost = self._send_with_cost(method, parameters, retry_count, timeout)
-        self.last_net_cost = net_cost
-        return result
+            return None
+        return api_response["result"]
 
     def send_batches(self, method, batches, retry_count: int = 1, timeout=None) -> list:
-        """Run several rpc calls concurrently, the way the app does (two in flight).
-
-        Returns one (result, net_cost) tuple per batch; a failed batch yields (None, None)
-        instead of aborting the others.
-        """
-        batches = [batch for batch in batches if batch]
-        if not batches:
-            return []
-        if len(batches) == 1:
-            return [self._send_with_cost(method, batches[0], retry_count, timeout)]
-
+        """Run several rpc calls two at a time, the way the app does. A failed one yields None."""
         if self._executor is None:
             self._executor = ThreadPoolExecutor(
                 max_workers=2,
@@ -2540,18 +2522,13 @@ class DreameVacuumMiHomeCloudProtocol:
                 initializer=self._init_worker_session,
             )
 
-        futures = [
-            self._executor.submit(self._send_with_cost, method, batch, retry_count, timeout) for batch in batches
-        ]
         results = []
-        for future in futures:
+        for future in [self._executor.submit(self.send, method, batch, retry_count, timeout) for batch in batches]:
             try:
                 results.append(future.result())
-            except Exception as ex:  # noqa: BLE001 - one bad batch must not kill the rest
-                _LOGGER.debug("Parallel rpc batch failed: %s", ex)
-                results.append((None, None))
-        if results:
-            self.last_net_cost = results[0][1]
+            except Exception as ex:
+                _LOGGER.warning("Parallel rpc batch failed: %s", ex)
+                results.append(None)
         return results
 
     def get_device_property(self, key, limit=1, time_start=0, time_end=9999999999):
@@ -2740,7 +2717,6 @@ class DreameVacuumMiHomeCloudProtocol:
         # generate_enc_params encrypts the dict it is given in place; sign a copy so `params`
         # stays plain for the replay below - re-signing an encrypted copy is "invalid signature".
         fields = self.generate_enc_params(url, "POST", signed_nonce, nonce, dict(params), self._ssecurity)
-        token_before = self._service_token  # to tell "my token expired" from "someone renewed it"
 
         session = self._request_session()
         while retries < retry_count + 1:
@@ -2764,19 +2740,17 @@ class DreameVacuumMiHomeCloudProtocol:
             _LOGGER.warning("Execute api call failed with response: %s", response.text)
 
             # Mi Home does not wait for the next poll after a rejected token: it mints a fresh
-            # serviceToken from the stored passToken and immediately replays the request that
-            # failed. Do the same, once, through the regular login() - it takes the passToken
-            # path and reaches for the password only when that is refused - so a rotated token
-            # costs one extra round trip instead of a whole update cycle and an "unavailable"
-            # blip. If the renewal fails, the caller's check_login() marks the session dead as
-            # before and the next update cycle logs in again.
-            # ssecurity rotates with the token, so the request is rebuilt from scratch instead
-            # of resending `fields`. With batches in flight several calls can be rejected at
-            # once; the lock keeps them from logging in on top of each other, and whoever
-            # loses the race finds the token already renewed and simply replays.
+            # serviceToken from the stored passToken and replays the request that failed. Do the
+            # same, once. If the renewal fails, _api_call() marks the session dead as before and
+            # the next update cycle logs in again.
+            # With batches in flight several calls can be rejected at once: whoever waited for
+            # the lock finds the token already renewed and simply replays.
             if _auth_retry and self._auth_rejected(response):
                 with self._auth_lock:
-                    renewed = self._service_token != token_before or self.login()
+                    renewed = self._service_token != cookies["serviceToken"]
+                    if not renewed and time.monotonic() >= self._next_renewal:
+                        self._next_renewal = time.monotonic() + TOKEN_RENEWAL_INTERVAL
+                        renewed = self.login()
                 if renewed:
                     _LOGGER.debug("Token renewed after auth error, replaying request")
                     return self.request(url, params, retry_count, timeout, _auth_retry=False)
@@ -3012,37 +2986,20 @@ class DreameVacuumProtocol:
     def get_properties(self, parameters: Any = None, retry_count: int = 1, timeout=None) -> Any:
         return self.send("get_properties", parameters=parameters, retry_count=retry_count, timeout=timeout)
 
+    @property
+    def mi_home_rpc(self) -> bool:
+        """True when properties travel over the Mi Home cloud, not local miIO or the Dreame cloud."""
+        return bool((self.prefer_cloud or not self.device) and self.device_cloud and not self.dreame_cloud)
+
     def get_properties_batches(self, batches, retry_count: int = 1, timeout=None) -> list:
-        """Request several property batches at once and return (result, net_cost) per batch.
+        """Request several property batches, in parallel where the transport allows it."""
+        # send() is the one that logs in, so without a session go through it
+        if len(batches) > 1 and self.mi_home_rpc and self.device_cloud.logged_in:
+            results = self.device_cloud.send_batches("get_properties", batches, retry_count, timeout)
+            self._connected = None not in results
+            return results
 
-        Mi Home never chains its property requests: it fires the cached batch and the device
-        batch together, so a poll costs one round trip instead of one per chunk. Only the Mi
-        Home cloud can do this (the local miIO socket and the Dreame cloud are sequential by
-        nature), everything else falls back to one call after another.
-        """
-        if (self.prefer_cloud or not self.device) and self.device_cloud:
-            if not self.device_cloud.logged_in:
-                # Same login path as send(), so batches never race ahead of authentication
-                self.device_cloud.login()
-                if self.device_cloud.logged_in and not self.device_cloud.device_id:
-                    if self.cloud.device_id:
-                        self.device_cloud._did = self.cloud.device_id
-                    elif self._mac:
-                        self.device_cloud.get_info(self._mac)
-
-            if not self.device_cloud.logged_in:
-                raise DeviceException(key="cloud_login_failed") from None
-
-            send_batches = getattr(self.device_cloud, "send_batches", None)
-            if send_batches is not None:
-                results = send_batches("get_properties", batches, retry_count, timeout)
-                if results and all(result is None for result, _ in results):
-                    self._connected = False
-                    raise DeviceException(key="cloud_unreachable") from None
-                self._connected = True
-                return results
-
-        return [(self.get_properties(batch, retry_count, timeout), None) for batch in batches]
+        return [self.get_properties(batch, retry_count, timeout) for batch in batches]
 
     def set_property(self, siid: int, piid: int, value: Any = None, retry_count: int = 2) -> Any:
         return self._set_properties(
