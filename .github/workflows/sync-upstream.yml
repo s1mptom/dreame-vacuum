@@ -11,11 +11,10 @@ name: sync-upstream
 # so we poll. A run that finds nothing new exits in a few seconds.
 #
 # Why merge and not "reset to upstream + re-apply patches with sed": our patch is real
-# code, not a substitution - in dreame/protocol.py the passToken re-login fix (upstream's
-# login_step_3 hits CookieConflictError), the Mi Home app API (sid=mijia, api.mijia.tech),
-# replaying a request right after a token renewal and parallel rpc batches; in device.py,
-# map.py and types.py the cached/device property split and parallel map object fetches. A merge keeps it as history and tells
-# us honestly when upstream touches the same lines — that is exactly when a human
+# code, not a substitution - in dreame/protocol.py the Mi Home app API (sid=mijia,
+# api.mijia.tech), replaying a request right after a token renewal and parallel rpc
+# batches; in device.py the two places that use those batches. A merge keeps it as history
+# and tells us honestly when upstream touches the same lines — that is exactly when a human
 # must look. On conflict the workflow aborts the merge, pushes nothing, and opens an
 # issue.
 #
@@ -96,9 +95,9 @@ jobs:
             CONFLICTS=$(git diff --name-only --diff-filter=U | sed 's/^/- /')
             git merge --abort || true
             echo "::error::Merge conflict with upstream — nothing pushed."
-            TITLE="Upstream sync conflict ($(date -u +%Y-%m-%d))"
+            TITLE="Upstream sync conflict"
             if ! gh issue list --state open --search "$TITLE in:title" --json title -q '.[].title' | grep -qF "$TITLE"; then
-              gh issue create --title "$TITLE" --body "$(printf 'Automatic merge of `upstream/%s` into `%s` hit a conflict, so nothing was pushed and no release was cut. This fork is still on its previous commit and HA keeps running the version it has.\n\nConflicting files:\n%s\n\nResolve locally:\n```\ngit fetch upstream %s\ngit checkout %s\ngit merge upstream/%s\n```\nOur patch lives mostly in `custom_components/dreame_vacuum/dreame/protocol.py` (passToken re-login fix, Mi Home app API, token-renewal replay, parallel rpc batches) plus the property batching in `device.py` and map prefetch in `map.py`. Once merged and pushed, run this workflow with `force_release` to publish.' "$UPSTREAM_BRANCH" "$BRANCH" "$CONFLICTS" "$UPSTREAM_BRANCH" "$BRANCH" "$UPSTREAM_BRANCH")"
+              gh issue create --title "$TITLE" --body "$(printf 'Automatic merge of `upstream/%s` into `%s` hit a conflict, so nothing was pushed and no release was cut. This fork is still on its previous commit and HA keeps running the version it has.\n\nConflicting files:\n%s\n\nResolve locally:\n```\ngit fetch upstream %s\ngit checkout %s\ngit merge upstream/%s\n```\nOur patch lives mostly in `custom_components/dreame_vacuum/dreame/protocol.py` (Mi Home app API, token-renewal replay, parallel rpc batches) plus the property batching in `device.py`; `tests/` checks it. Once merged and pushed, run this workflow with `force_release` to publish.' "$UPSTREAM_BRANCH" "$BRANCH" "$CONFLICTS" "$UPSTREAM_BRANCH" "$BRANCH" "$UPSTREAM_BRANCH")"
             fi
             exit 1
           fi
@@ -166,5 +165,5 @@ jobs:
             "${PRERELEASE[@]}" \
             --target "$(git rev-parse HEAD)" \
             --title "$TAG" \
-            --notes "Fork of Tasshack/dreame-vacuum \`$U\` with the Mi Home cloud fixes: working passToken re-login, the Mi Home app API, immediate replay after a token renewal and parallel property/map requests. Built automatically by \`sync-upstream\`." \
+            --notes "Fork of Tasshack/dreame-vacuum \`$U\` with the Mi Home cloud patches: the Mi Home app API, immediate replay after a token renewal and parallel property requests. Built automatically by \`sync-upstream\`." \
             "$DOMAIN.zip"
