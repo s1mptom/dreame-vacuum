@@ -8,6 +8,7 @@ import base64
 import json
 import os
 import sys
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -32,6 +33,8 @@ class Cloud:
         self.account_up = True
         self.reject_all = False
         self.lost = set()  # dids whose batch never gets an answer
+        self.posts = 0
+        self.before_answer = lambda: None
 
     @staticmethod
     def ssecurity(token):
@@ -52,6 +55,7 @@ class Cloud:
         return SimpleNamespace(status_code=200, text="ok", cookies=[cookie])
 
     def post(self, url, cookies, data, **_):
+        self.posts += 1
         token = cookies["serviceToken"]
         if self.reject_all or token != self.valid:
             return SimpleNamespace(status_code=401, text='{"code":2,"message":"auth error"}')
@@ -63,6 +67,7 @@ class Cloud:
         if isinstance(asked, list) and self.lost & {item["did"] for item in asked}:
             raise OSError("read timed out")
         body = {"code": 0, "result": [{**item, "code": 0, "value": 1} for item in asked] if isinstance(asked, list) else {}}
+        self.before_answer()
         cipher = MiHome.decrypt_rc4(key, base64.b64encode(json.dumps(body).encode()).decode())
         return SimpleNamespace(status_code=200, text=base64.b64encode(cipher).decode())
 
@@ -95,7 +100,7 @@ class MiHomeCloudTest(unittest.TestCase):
     def test_session_recovers_after_failed_renewal(self):
         self.cloud.valid = "revoked"
         self.cloud.account_up = False
-        self.assertEqual(self.poll(), [None] * 4)
+        self.assertIn(None, self.poll())
         self.assertFalse(self.protocol.connected)
         self.cloud.account_up = True
         self.assertNotIn(None, self.poll())
@@ -115,6 +120,28 @@ class MiHomeCloudTest(unittest.TestCase):
         for _ in range(5):
             client.send_batches("get_properties", BATCHES, 0)
         self.assertEqual(self.cloud.issued, 1)
+
+    def test_outage_does_not_wait_for_every_batch(self):
+        self.cloud.lost = {item["did"] for batch in BATCHES for item in batch}
+        self.cloud.posts = 0
+        batches = BATCHES * 10
+        with mock.patch.object(self.protocol.device_cloud, "check_login", lambda *_: threading.Event().wait(0.01)):
+            results = self.protocol.get_properties_batches(batches, retry_count=0)
+        self.assertEqual(results, [None])
+        self.assertLess(self.cloud.posts, 10)
+
+    def test_no_thread_outlives_the_poll(self):
+        # Home Assistant waits up to 10 s for leftover non-daemon threads when it stops
+        self.poll()
+        for thread in threading.enumerate():
+            if thread.name.startswith("dreame-rpc"):
+                thread.join(1)
+                self.assertFalse(thread.is_alive())
+
+    def test_answer_survives_a_renewal_made_meanwhile(self):
+        client = self.protocol.device_cloud
+        self.cloud.before_answer = lambda: setattr(client, "_ssecurity", Cloud.ssecurity("t9"))
+        self.assertEqual(client.send("get_properties", BATCHES[0], 0)[0]["value"], 1)
 
     def test_lost_batch_fails_the_poll(self):
         self.cloud.lost = {"3"}

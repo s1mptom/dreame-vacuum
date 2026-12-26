@@ -1756,10 +1756,7 @@ class DreameVacuumMiHomeCloudProtocol:
         self.captcha_img = None
         self._fail_count = 0
         self._connected = False
-        # Mi Home keeps two rpc calls in flight instead of chaining them. requests.Session is
-        # not thread safe, so parallel workers get their own persistent session; the pool
-        # threads are reused, which keeps the TLS connection alive between update cycles.
-        self._executor = None
+        # requests.Session is not thread safe, so the workers of send_batches() get their own
         self._worker_sessions = thread_local()
         # serviceToken and ssecurity are rotated together, so only one thread may renew them
         self._auth_lock = Lock()
@@ -2514,21 +2511,26 @@ class DreameVacuumMiHomeCloudProtocol:
         return api_response["result"]
 
     def send_batches(self, method, batches, retry_count: int = 1, timeout=None) -> list:
-        """Run several rpc calls two at a time, the way the app does. A failed one yields None."""
-        if self._executor is None:
-            self._executor = ThreadPoolExecutor(
-                max_workers=2,
-                thread_name_prefix="dreame-rpc",
-                initializer=self._init_worker_session,
-            )
+        """Run several rpc calls two at a time, the way the app does.
 
+        One lost batch fails the whole poll, so the results end at the first one, given as None.
+        """
+        # Not kept between polls: Home Assistant waits up to 10 s for idle pool threads when it stops
+        executor = ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="dreame-rpc", initializer=self._init_worker_session
+        )
         results = []
-        for future in [self._executor.submit(self.send, method, batch, retry_count, timeout) for batch in batches]:
-            try:
-                results.append(future.result())
-            except Exception as ex:
-                _LOGGER.warning("Parallel rpc batch failed: %s", ex)
-                results.append(None)
+        try:
+            for future in [executor.submit(self.send, method, batch, retry_count, timeout) for batch in batches]:
+                try:
+                    results.append(future.result())
+                except Exception as ex:
+                    _LOGGER.warning("Parallel rpc batch failed: %s", ex)
+                    results.append(None)
+                if results[-1] is None:
+                    break
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
         return results
 
     def get_device_property(self, key, limit=1, time_start=0, time_end=9999999999):
@@ -2735,7 +2737,8 @@ class DreameVacuumMiHomeCloudProtocol:
             if response.status_code == 200:
                 self._fail_count = 0
                 self._connected = True
-                decoded = self.decrypt_rc4(self.signed_nonce(fields["_nonce"]), response.text)
+                # Another thread may have renewed ssecurity meanwhile, so keep the key we signed with
+                decoded = self.decrypt_rc4(signed_nonce, response.text)
                 return json.loads(decoded) if decoded else None
             _LOGGER.warning("Execute api call failed with response: %s", response.text)
 
@@ -2773,9 +2776,6 @@ class DreameVacuumMiHomeCloudProtocol:
         self._connected = False
         self._logged_in = False
         self._auth_failed = False
-        if self._executor:
-            self._executor.shutdown(wait=False)
-            self._executor = None
         if self._thread:
             self._queue.put([])
 
